@@ -41,9 +41,12 @@
       // feeds rate-limit. Overlapping runs are skipped by the `supplier_sync_locks`
       // row lock, so a slow run cannot pile up.
       "* * * * *",
-      // Full catalogue re-import (products, categories, translations). Heavy, so
-      // once a day. Must match FULL_SYNC_CRONS in worker/index.mjs.
-      "15 2 * * *"
+      // Full catalogue re-import: discovers and inserts brand-new products
+      // (bounded per run by FULL_SYNC_MAX_NEW_PRODUCTS). Runs every 6 hours so
+      // new products appear within hours and an initial backlog clears over a
+      // day, rather than only once nightly. Must match FULL_SYNC_CRONS in
+      // worker/index.mjs.
+      "15 2,8,14,20 * * *"
     ]
   }
 }

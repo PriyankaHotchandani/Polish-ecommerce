@@ -110,39 +110,51 @@ export async function translateTexts(
         })
     }
 
-    const formData = new URLSearchParams()
+    // DeepL rejects very large requests (too many text params / body size), so
+    // translate in bounded batches and preserve input order.
+    const DEEPL_BATCH_SIZE = 40
+    const results: string[] = []
 
-    formData.set('auth_key', apiKey)
-    formData.set('source_lang', options.sourceLang || 'PL')
-    formData.set('target_lang', options.targetLang || 'EN')
-    formData.set('preserve_formatting', '1')
-    formData.set('split_sentences', 'nonewlines')
+    for (let start = 0; start < cleanTexts.length; start += DEEPL_BATCH_SIZE) {
+        const batch = cleanTexts.slice(start, start + DEEPL_BATCH_SIZE)
+        const formData = new URLSearchParams()
 
-    if (options.html) {
-        formData.set('tag_handling', 'html')
+        formData.set('auth_key', apiKey)
+        formData.set('source_lang', options.sourceLang || 'PL')
+        formData.set('target_lang', options.targetLang || 'EN')
+        formData.set('preserve_formatting', '1')
+        formData.set('split_sentences', 'nonewlines')
+
+        if (options.html) {
+            formData.set('tag_handling', 'html')
+        }
+
+        for (const text of batch) {
+            formData.append('text', text)
+        }
+
+        const response = await fetch(apiUrl, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/x-www-form-urlencoded',
+                'User-Agent': 'Polish-ecommerce-deepl-sync/1.0',
+            },
+            body: formData.toString(),
+            cache: 'no-store',
+        })
+
+        if (!response.ok) {
+            const responseText = await response.text()
+            throw new Error(`DeepL translation failed (${response.status}): ${responseText}`)
+        }
+
+        const json = await response.json() as DeepLTranslationResponse
+        for (const entry of json.translations) {
+            results.push(entry.text)
+        }
     }
 
-    for (const text of cleanTexts) {
-        formData.append('text', text)
-    }
-
-    const response = await fetch(apiUrl, {
-        method: 'POST',
-        headers: {
-            'Content-Type': 'application/x-www-form-urlencoded',
-            'User-Agent': 'Polish-ecommerce-deepl-sync/1.0',
-        },
-        body: formData.toString(),
-        cache: 'no-store',
-    })
-
-    if (!response.ok) {
-        const responseText = await response.text()
-        throw new Error(`DeepL translation failed (${response.status}): ${responseText}`)
-    }
-
-    const json = await response.json() as DeepLTranslationResponse
-    return json.translations.map((entry) => entry.text)
+    return results
 }
 
 export async function translateUniqueMap(
