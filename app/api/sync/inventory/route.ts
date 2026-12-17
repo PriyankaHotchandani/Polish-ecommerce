@@ -122,9 +122,28 @@ const DEFAULT_STOCK_FEED_URL = 'https://vpn.gwalento.ovh/stany.txt'
 const DEFAULT_INFO_FEED_URL = 'https://vpn.gwalento.ovh/b2b/info.txt'
 const DEFAULT_E24_FEED_URL = 'https://e24files.com/saly-prajo-prod/offer/product/e0b71484-450a-43f4-ae3d-616e8f182905.xml'
 const INVENTORY_LOCK_NAME = 'inventory_sync'
-const INVENTORY_LOCK_TTL_SECONDS = 600
-const FEED_FETCH_TIMEOUT_MS = 60000
-const FEED_FETCH_MAX_RETRIES = 3
+// The lock TTL is the self-heal window for an orphaned lock: a run that is
+// killed (platform timeout / crash) before its finally{} release leaves the
+// lock held until it expires. It was 600s while a healthy run is far shorter,
+// so a single killed run blocked every cron for up to 10 minutes -- which also
+// starved the nightly full sync. Keep it short; the bounded fetch + capped full
+// sync below guarantee a healthy run finishes well inside this window.
+const INVENTORY_LOCK_TTL_SECONDS = 300
+// Bound the fetch phase so a slow/hanging supplier endpoint can't keep a run
+// alive long enough to be killed before it releases the lock. Worst case per
+// feed is ~(timeout + backoff) * retries, and feeds run in parallel.
+const FEED_FETCH_TIMEOUT_MS = 25000
+const FEED_FETCH_MAX_RETRIES = 2
+// Cap how many brand-new products one full sync translates + inserts. Without a
+// DeepL key the translation fallback is one HTTP request per text, and the
+// Worker runtime caps outbound subrequests per invocation (~1000), so an
+// unbounded full sync over the whole catalogue (~5.5k rows => ~11k translate
+// requests) overruns that limit and fails -- which is why new products never
+// landed. Remaining new products are picked up on the next full run.
+const FULL_SYNC_MAX_NEW_PRODUCTS = Math.max(
+    1,
+    Number.parseInt(process.env.FULL_SYNC_MAX_NEW_PRODUCTS || '', 10) || 200
+)
 
 function ensureEnv(name: string): string {
     const value = process.env[name]
@@ -815,6 +834,10 @@ async function runSync(request: NextRequest) {
         const e24FetchMs = e24Fetch.durationMs
 
         nokautRows = parseNokautFeed(nokautFetch.content)
+        // Count Nokaut offers before the E24 concat below, so full-mode can tell
+        // whether the (flaky, on-demand) Nokaut catalogue feed actually returned
+        // anything this run.
+        const parseNokautOnlyCount = nokautRows.length
 
         const stockParseResult = parseStockFeed(stockFetch.content)
         stockRows = stockParseResult.rows
@@ -950,139 +973,190 @@ async function runSync(request: NextRequest) {
             })
         }
 
+        // ---- full sync: discover and insert brand-new catalogue products ----
+        // Existing products are kept current by the light inventory run
+        // (stock/price/info via RPC). Full mode's job is ONLY to add products
+        // that don't exist yet, so the catalogue can grow. Restricting the heavy
+        // path (translation + upserts) to new SKUs keeps every run inside the
+        // Worker subrequest/time budget and never overwrites existing product
+        // data or translations.
         const stockBySku = new Map(stockRows.map((row) => [row.sku, row]))
         const infoBySku = new Map(infoRows.map((row) => [row.sku, row]))
 
-        const allCategoryPaths = nokautRows
-            .map((row) => row.category_path || '')
-            .filter(Boolean)
-
-        const categoryLeafNames = allCategoryPaths.map((path) => {
-            const parts = path.split('/').map((part) => part.trim()).filter(Boolean)
-            return parts[parts.length - 1] || path
-        })
-
-        const titleTranslations = skipTranslation
-            ? new Map()
-            : await translateUniqueMap(
-                nokautRows.map((row) => row.nazwa || ''),
-                { sourceLang: 'PL', targetLang: 'EN' }
-            )
-
-        const descriptionTranslations = skipTranslation
-            ? new Map()
-            : await translateUniqueMap(
-                nokautRows.map((row) => normalizeForTranslation(row.opis)),
-                { sourceLang: 'PL', targetLang: 'EN' }
-            )
-
-        const categoryTranslations = skipTranslation
-            ? new Map()
-            : await translateUniqueMap(
-                categoryLeafNames,
-                { sourceLang: 'PL', targetLang: 'EN' }
-            )
-
-        const categoryIdByPath = await upsertCategories(supabase, allCategoryPaths, categoryTranslations)
-
-        const skus = nokautRows
-            .map((row) => row.sku_nokaut || '')
-            .filter(Boolean)
-
-        const existingBySku = await fetchExistingProductMeta(supabase, skus)
-
-        const upsertPayload: ProductInsert[] = nokautRows
-            .map((offer) => {
-                const sku = offer.sku_nokaut?.trim() || ''
-                const stock = stockBySku.get(sku)
-                const info = infoBySku.get(sku)
-                const categoryPath = offer.category_path || ''
-                const categoryId = categoryIdByPath.get(categoryPath)
-                const sourceTitle = offer.nazwa?.trim() || ''
-                const sourceDescription = offer.opis?.trim() || null
-                const sourceDescriptionForTranslation = normalizeForTranslation(sourceDescription)
-
-                if (!sku || !sourceTitle || !categoryId) {
-                    return null
-                }
-
-                const existing = existingBySku.get(sku)
-                const computedSlug = slugify(`${sourceTitle}-${sku}`) || slugify(sku)
-
-                const imageUrls = [
-                    offer.zdjecie_glowne,
-                    ...(offer.zdjecia_produktu_pozostale || []),
-                ].filter(Boolean) as string[]
-
-                const uniqueImageUrls = Array.from(new Set(imageUrls))
-                const translatedTitle = titleTranslations.get(sourceTitle) || null
-                const translatedDescription = sourceDescriptionForTranslation
-                    ? (descriptionTranslations.get(sourceDescriptionForTranslation) || null)
-                    : null
-
-                const payload: ProductInsert = {
-                    sku,
-                    title: sourceTitle,
-                    slug: existing?.slug || computedSlug,
-                    brand: offer.brand,
-                    description: sourceDescription,
-                    title_translations: {
-                        pl: sourceTitle,
-                        en: translatedTitle,
-                    },
-                    description_translations: translatedDescription
-                        ? {
-                            pl: sourceDescription,
-                            en: translatedDescription,
-                        }
-                        : null,
-                    price_retail: stock?.brutto ?? 0,
-                    price_wholesale: stock?.netto ?? 0,
-                    inventory_count: stock?.stan ?? 0,
-                    category_id: categoryId,
-                    image_urls: uniqueImageUrls.length > 0 ? uniqueImageUrls : null,
-                    specifications: {
-                        source_url_produktu: offer.url_produktu,
-                        source_cn: info?.cn || null,
-                        source_ena: info?.ena || null,
-                        source_waga: info?.waga ?? null,
-                    },
-                    source_co: offer.co,
-                    source_nazwa: offer.nazwa,
-                    source_opis: offer.opis,
-                    source_url_produktu: offer.url_produktu,
-                    source_zdjecie_glowne: offer.zdjecie_glowne,
-                    source_zdjecia_produktu_pozostale: offer.zdjecia_produktu_pozostale,
-                    source_sku_nokaut: sku,
-                    source_sku_stan: stock?.sku || null,
-                    source_stan: stock?.stan ?? null,
-                    source_netto: stock?.netto ?? null,
-                    source_brutto: stock?.brutto ?? null,
-                    source_sku_info: info?.sku || null,
-                    source_ena: info?.ena || null,
-                    source_cn: info?.cn || null,
-                    source_waga: info?.waga ?? null,
-                    is_promotional: offer.is_promotional,
-                    updated_at: new Date().toISOString(),
-                }
-
-                return payload
-            })
-            .filter((row): row is ProductInsert => Boolean(row))
-
-        const payloadChunks = chunkArray(upsertPayload, 200)
-
-        for (const chunk of payloadChunks) {
-            const { error } = await supabase
-                .from('products')
-                .upsert(chunk as never, { onConflict: 'sku' })
-
-            if (error) {
-                throw new Error(`Product upsert failed: ${error.message}`)
+        // Deduplicate catalogue offers by SKU (Nokaut + E24, first wins) and keep
+        // only offers complete enough to become a product (SKU + title + category).
+        const offerBySku = new Map<string, NokautOfferRow>()
+        for (const offer of nokautRows) {
+            const sku = offer.sku_nokaut?.trim() || ''
+            const title = offer.nazwa?.trim() || ''
+            const categoryPath = offer.category_path?.trim() || ''
+            if (!sku || !title || !categoryPath) continue
+            if (!offerBySku.has(sku)) {
+                offerBySku.set(sku, offer)
             }
-
-            updatedRows += chunk.length
         }
+
+        const nokautOffersParsed = parseNokautOnlyCount
+        let catalogWarning: string | null = null
+        if (nokautFeedUrl && nokautOffersParsed === 0) {
+            catalogWarning = `Nokaut catalogue feed produced 0 offers (${nokautFetch.content.length} bytes); catalogue limited to E24 this run.`
+            console.warn(`[inventory-sync] ${catalogWarning}`)
+        }
+
+        const candidateSkus = Array.from(offerBySku.keys())
+        const existingBySku = await fetchExistingProductMeta(supabase, candidateSkus)
+
+        const newOffers = candidateSkus
+            .filter((sku) => !existingBySku.has(sku))
+            .map((sku) => offerBySku.get(sku) as NokautOfferRow)
+
+        const totalNewCandidates = newOffers.length
+        const offersToProcess = newOffers.slice(0, FULL_SYNC_MAX_NEW_PRODUCTS)
+        const deferredNewProducts = Math.max(0, totalNewCandidates - offersToProcess.length)
+
+        let newProductsInserted = 0
+
+        if (offersToProcess.length > 0) {
+            const processCategoryPaths = offersToProcess
+                .map((row) => row.category_path || '')
+                .filter(Boolean)
+
+            const processCategoryLeafNames = processCategoryPaths.map((path) => {
+                const parts = path.split('/').map((part) => part.trim()).filter(Boolean)
+                return parts[parts.length - 1] || path
+            })
+
+            const titleTranslations = skipTranslation
+                ? new Map<string, string>()
+                : await translateUniqueMap(
+                    offersToProcess.map((row) => row.nazwa || ''),
+                    { sourceLang: 'PL', targetLang: 'EN' }
+                )
+
+            const descriptionTranslations = skipTranslation
+                ? new Map<string, string>()
+                : await translateUniqueMap(
+                    offersToProcess.map((row) => normalizeForTranslation(row.opis)),
+                    { sourceLang: 'PL', targetLang: 'EN' }
+                )
+
+            const categoryTranslations = skipTranslation
+                ? new Map<string, string>()
+                : await translateUniqueMap(
+                    processCategoryLeafNames,
+                    { sourceLang: 'PL', targetLang: 'EN' }
+                )
+
+            const categoryIdByPath = await upsertCategories(supabase, processCategoryPaths, categoryTranslations)
+
+            const insertPayload: ProductInsert[] = offersToProcess
+                .map((offer) => {
+                    const sku = offer.sku_nokaut?.trim() || ''
+                    const stock = stockBySku.get(sku)
+                    const info = infoBySku.get(sku)
+                    const categoryPath = offer.category_path || ''
+                    const categoryId = categoryIdByPath.get(categoryPath)
+                    const sourceTitle = offer.nazwa?.trim() || ''
+                    const sourceDescription = offer.opis?.trim() || null
+                    const sourceDescriptionForTranslation = normalizeForTranslation(sourceDescription)
+
+                    if (!sku || !sourceTitle || !categoryId) {
+                        return null
+                    }
+
+                    const computedSlug = slugify(`${sourceTitle}-${sku}`) || slugify(sku)
+
+                    const imageUrls = [
+                        offer.zdjecie_glowne,
+                        ...(offer.zdjecia_produktu_pozostale || []),
+                    ].filter(Boolean) as string[]
+
+                    const uniqueImageUrls = Array.from(new Set(imageUrls))
+                    const translatedTitle = titleTranslations.get(sourceTitle) || null
+                    const translatedDescription = sourceDescriptionForTranslation
+                        ? (descriptionTranslations.get(sourceDescriptionForTranslation) || null)
+                        : null
+
+                    const payload: ProductInsert = {
+                        sku,
+                        title: sourceTitle,
+                        slug: computedSlug,
+                        brand: offer.brand,
+                        description: sourceDescription,
+                        title_translations: {
+                            pl: sourceTitle,
+                            en: translatedTitle,
+                        },
+                        description_translations: translatedDescription
+                            ? {
+                                pl: sourceDescription,
+                                en: translatedDescription,
+                            }
+                            : null,
+                        price_retail: stock?.brutto ?? 0,
+                        price_wholesale: stock?.netto ?? 0,
+                        inventory_count: stock?.stan ?? 0,
+                        category_id: categoryId,
+                        image_urls: uniqueImageUrls.length > 0 ? uniqueImageUrls : null,
+                        specifications: {
+                            source_url_produktu: offer.url_produktu,
+                            source_cn: info?.cn || null,
+                            source_ena: info?.ena || null,
+                            source_waga: info?.waga ?? null,
+                        },
+                        source_co: offer.co,
+                        source_nazwa: offer.nazwa,
+                        source_opis: offer.opis,
+                        source_url_produktu: offer.url_produktu,
+                        source_zdjecie_glowne: offer.zdjecie_glowne,
+                        source_zdjecia_produktu_pozostale: offer.zdjecia_produktu_pozostale,
+                        source_sku_nokaut: sku,
+                        source_sku_stan: stock?.sku || null,
+                        source_stan: stock?.stan ?? null,
+                        source_netto: stock?.netto ?? null,
+                        source_brutto: stock?.brutto ?? null,
+                        source_sku_info: info?.sku || null,
+                        source_ena: info?.ena || null,
+                        source_cn: info?.cn || null,
+                        source_waga: info?.waga ?? null,
+                        is_promotional: offer.is_promotional,
+                        updated_at: new Date().toISOString(),
+                    }
+
+                    return payload
+                })
+                .filter((row): row is ProductInsert => Boolean(row))
+
+            // onConflict:'sku' keeps this safe even if a SKU was created between
+            // the existence check and this write (concurrent run / race).
+            for (const chunk of chunkArray(insertPayload, 200)) {
+                const { error } = await supabase
+                    .from('products')
+                    .upsert(chunk as never, { onConflict: 'sku' })
+
+                if (error) {
+                    throw new Error(`Product insert failed: ${error.message}`)
+                }
+
+                newProductsInserted += chunk.length
+            }
+        }
+
+        updatedRows = newProductsInserted
+
+        // Stock SKUs with no catalogue entry at all cannot become products --
+        // surfaced for visibility into the stock-vs-catalogue gap.
+        const stockOnlySkus = stockRows.reduce(
+            (count, row) => (offerBySku.has(row.sku) || existingBySku.has(row.sku) ? count : count + 1),
+            0
+        )
+
+        const fullWarningParts: string[] = []
+        if (catalogWarning) fullWarningParts.push(catalogWarning)
+        if (deferredNewProducts > 0) {
+            fullWarningParts.push(`${deferredNewProducts} new product(s) deferred to the next full run (cap ${FULL_SYNC_MAX_NEW_PRODUCTS}).`)
+        }
+        const fullWarning = fullWarningParts.length > 0 ? fullWarningParts.join(' ') : null
 
         await logSyncRun(supabase, {
             p_status: 'success',
@@ -1098,17 +1172,23 @@ async function runSync(request: NextRequest) {
             p_nokaut_fetch_ms: nokautFetchMs,
             p_stock_fetch_ms: stockFetchMs,
             p_info_fetch_ms: infoFetchMs,
-            p_error_message: null,
+            p_error_message: fullWarning,
         })
 
         return NextResponse.json({
             success: true,
             mode: 'full',
-            updatedRows,
+            newProductsInserted,
+            deferredNewProducts,
+            totalNewCandidates,
+            maxNewPerRun: FULL_SYNC_MAX_NEW_PRODUCTS,
+            stockOnlySkus,
             inventoryRowsParsed: inventoryPayload.length,
             infoRowsParsed: infoRows.length,
             nokautRowsParsed: nokautRows.length,
+            nokautOffersParsed,
             e24RowsParsed: e24Rows.length,
+            catalogWarning,
             skippedRows: {
                 stock: stockRowsSkipped,
                 info: infoRowsSkipped,

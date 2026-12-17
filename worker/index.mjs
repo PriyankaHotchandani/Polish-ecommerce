@@ -22,7 +22,7 @@ export { BucketCachePurge } from '../.open-next/worker.js'
 // categories, translations) and is far heavier, so it runs nightly; everything
 // else is a quantity/price refresh. Keep in sync with `triggers.crons` in
 // wrangler.jsonc: an expression missing here falls back to the light sync.
-const FULL_SYNC_CRONS = new Set(['15 2 * * *'])
+const FULL_SYNC_CRONS = new Set(['15 2,8,14,20 * * *'])
 
 function resolveBaseUrl(env) {
     const configured = env.SYNC_BASE_URL || env.NEXT_PUBLIC_SITE_URL

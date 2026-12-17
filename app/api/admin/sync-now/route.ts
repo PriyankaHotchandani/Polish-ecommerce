@@ -48,7 +48,12 @@ export async function POST(request: NextRequest) {
         return NextResponse.json({ error: 'Missing inventory sync secret' }, { status: 500 })
     }
 
-    const syncUrl = new URL('/api/sync/inventory?mode=inventory', request.url)
+    // Default to the fast inventory-only update; allow an explicit full run
+    // (?mode=full) to discover and insert brand-new catalogue products.
+    const requestedMode = (request.nextUrl.searchParams.get('mode') || 'inventory').toLowerCase()
+    const mode = requestedMode === 'full' ? 'full' : 'inventory'
+
+    const syncUrl = new URL(`/api/sync/inventory?mode=${mode}`, request.url)
     const response = await fetch(syncUrl, {
         method: 'POST',
         headers: {
@@ -69,10 +74,17 @@ export async function POST(request: NextRequest) {
         )
     }
 
+    const message = mode === 'full'
+        ? `Catalogue sync completed. ${payload?.newProductsInserted ?? 0} new product(s) added${
+            payload?.deferredNewProducts ? `, ${payload.deferredNewProducts} deferred to the next run` : ''
+          }.`
+        : `Inventory sync completed. ${payload?.updatedRows ?? 0} products updated.`
+
     return NextResponse.json({
         ok: true,
         synced: true,
-        message: `Inventory sync completed. ${payload?.updatedRows ?? 0} products updated.`,
+        mode,
+        message,
         details: payload,
     })
 }
