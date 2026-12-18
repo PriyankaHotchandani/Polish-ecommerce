@@ -36,16 +36,18 @@
   },
   "triggers": {
     "crons": [
-      // Quantity/price refresh. Every minute is the shortest interval Cloudflare
-      // Cron Triggers allow and is free; raise to "*/5 * * * *" if the supplier
-      // feeds rate-limit. Overlapping runs are skipped by the `supplier_sync_locks`
-      // row lock, so a slow run cannot pile up.
-      "* * * * *",
+      // Quantity/price refresh. Runs on EVEN minutes (not every minute) so it
+      // never coincides with the full catalogue cron at minute :15 -- otherwise
+      // the light run grabs the shared lock first and starves the full run. Two
+      // minutes is ample freshness for stock/price and halves lock contention.
+      // Overlapping runs are skipped by the `supplier_sync_locks` row lock, so a
+      // slow run cannot pile up.
+      "*/2 * * * *",
       // Full catalogue re-import: discovers and inserts brand-new products
-      // (bounded per run by FULL_SYNC_MAX_NEW_PRODUCTS). Runs every 6 hours so
-      // new products appear within hours and an initial backlog clears over a
-      // day, rather than only once nightly. Must match FULL_SYNC_CRONS in
-      // worker/index.mjs.
+      // (bounded per run by FULL_SYNC_MAX_NEW_PRODUCTS). Minute :15 is odd, so it
+      // never collides with the even-minute light cron above. Runs every 6 hours
+      // so new products appear within hours and an initial backlog clears over a
+      // day. Must match FULL_SYNC_CRONS in worker/index.mjs.
       "15 2,8,14,20 * * *"
     ]
   }
