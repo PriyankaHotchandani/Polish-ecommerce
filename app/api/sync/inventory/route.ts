@@ -144,6 +144,11 @@ const FULL_SYNC_MAX_NEW_PRODUCTS = Math.max(
     1,
     Number.parseInt(process.env.FULL_SYNC_MAX_NEW_PRODUCTS || '', 10) || 200
 )
+// A full sync contends with the every-minute light sync for the shared lock and
+// would otherwise skip; it waits up to this long (polling) to acquire, so it is
+// not starved. Kept well under the Worker cron time budget.
+const FULL_SYNC_LOCK_WAIT_MS = 120000
+const FULL_SYNC_LOCK_POLL_MS = 5000
 
 function ensureEnv(name: string): string {
     const value = process.env[name]
@@ -783,6 +788,21 @@ async function runSync(request: NextRequest) {
 
     try {
         lockAcquired = await acquireSyncLock(supabase, lockOwner)
+
+        // The full (catalogue) sync shares one lock with the every-minute light
+        // sync, and both cron triggers fire on the same minute -- so the light
+        // run almost always grabs the lock first and the full run would skip,
+        // meaning new products never get imported. A full run is infrequent and
+        // must not be starved, so wait for the current light run to release
+        // rather than giving up. Light runs are short, so this resolves quickly;
+        // the bounded wait stays well inside the Worker cron time budget.
+        if (!lockAcquired && isFullSync) {
+            const waitDeadline = Date.now() + FULL_SYNC_LOCK_WAIT_MS
+            while (!lockAcquired && Date.now() < waitDeadline) {
+                await sleep(FULL_SYNC_LOCK_POLL_MS)
+                lockAcquired = await acquireSyncLock(supabase, lockOwner)
+            }
+        }
 
         if (!lockAcquired) {
             await logSyncRun(supabase, {
