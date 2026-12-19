@@ -122,6 +122,13 @@ const DEFAULT_STOCK_FEED_URL = 'https://vpn.gwalento.ovh/stany.txt'
 const DEFAULT_INFO_FEED_URL = 'https://vpn.gwalento.ovh/b2b/info.txt'
 const DEFAULT_E24_FEED_URL = 'https://e24files.com/saly-prajo-prod/offer/product/e0b71484-450a-43f4-ae3d-616e8f182905.xml'
 const INVENTORY_LOCK_NAME = 'inventory_sync'
+// The full (catalogue) sync uses a SEPARATE lock from the every-2-minute light
+// sync. They never need to exclude each other -- full only INSERTS brand-new
+// SKUs (absent from the DB) while light only UPDATES existing rows, so they act
+// on disjoint rows -- and sharing one lock let the light sync's frequent/long
+// lock holds starve the full sync so it never ran. Distinct lock names keep each
+// serialized against itself without contending with the other.
+const CATALOG_LOCK_NAME = 'catalog_sync'
 // The lock TTL is the self-heal window for an orphaned lock: a run that is
 // killed (platform timeout / crash) before its finally{} release leaves the
 // lock held until it expires. It was 600s while a healthy run is far shorter,
@@ -144,11 +151,6 @@ const FULL_SYNC_MAX_NEW_PRODUCTS = Math.max(
     1,
     Number.parseInt(process.env.FULL_SYNC_MAX_NEW_PRODUCTS || '', 10) || 200
 )
-// A full sync contends with the every-minute light sync for the shared lock and
-// would otherwise skip; it waits up to this long (polling) to acquire, so it is
-// not starved. Kept well under the Worker cron time budget.
-const FULL_SYNC_LOCK_WAIT_MS = 120000
-const FULL_SYNC_LOCK_POLL_MS = 5000
 
 function ensureEnv(name: string): string {
     const value = process.env[name]
@@ -720,10 +722,11 @@ async function fetchTextWithRetry(url: string): Promise<FeedFetchResult> {
 
 async function acquireSyncLock(
     supabase: ReturnType<typeof createServiceClient>,
-    lockOwner: string
+    lockOwner: string,
+    lockName: string = INVENTORY_LOCK_NAME
 ): Promise<boolean> {
     const { data, error } = await supabase.rpc('acquire_inventory_sync_lock', {
-        p_lock_name: INVENTORY_LOCK_NAME,
+        p_lock_name: lockName,
         p_lock_owner: lockOwner,
         p_ttl_seconds: INVENTORY_LOCK_TTL_SECONDS,
     } as never)
@@ -737,10 +740,11 @@ async function acquireSyncLock(
 
 async function releaseSyncLock(
     supabase: ReturnType<typeof createServiceClient>,
-    lockOwner: string
+    lockOwner: string,
+    lockName: string = INVENTORY_LOCK_NAME
 ): Promise<void> {
     const { error } = await supabase.rpc('release_inventory_sync_lock', {
-        p_lock_name: INVENTORY_LOCK_NAME,
+        p_lock_name: lockName,
         p_lock_owner: lockOwner,
     } as never)
 
@@ -786,23 +790,12 @@ async function runSync(request: NextRequest) {
     let stockFetchMs = 0
     let infoFetchMs = 0
 
-    try {
-        lockAcquired = await acquireSyncLock(supabase, lockOwner)
+    // Full and light sync use separate locks so the full run is never starved by
+    // the light sync's frequent/long lock holds (they touch disjoint rows).
+    const lockName = isFullSync ? CATALOG_LOCK_NAME : INVENTORY_LOCK_NAME
 
-        // The full (catalogue) sync shares one lock with the every-minute light
-        // sync, and both cron triggers fire on the same minute -- so the light
-        // run almost always grabs the lock first and the full run would skip,
-        // meaning new products never get imported. A full run is infrequent and
-        // must not be starved, so wait for the current light run to release
-        // rather than giving up. Light runs are short, so this resolves quickly;
-        // the bounded wait stays well inside the Worker cron time budget.
-        if (!lockAcquired && isFullSync) {
-            const waitDeadline = Date.now() + FULL_SYNC_LOCK_WAIT_MS
-            while (!lockAcquired && Date.now() < waitDeadline) {
-                await sleep(FULL_SYNC_LOCK_POLL_MS)
-                lockAcquired = await acquireSyncLock(supabase, lockOwner)
-            }
-        }
+    try {
+        lockAcquired = await acquireSyncLock(supabase, lockOwner, lockName)
 
         if (!lockAcquired) {
             await logSyncRun(supabase, {
@@ -1241,7 +1234,7 @@ async function runSync(request: NextRequest) {
         throw error
     } finally {
         if (lockAcquired) {
-            await releaseSyncLock(supabase, lockOwner)
+            await releaseSyncLock(supabase, lockOwner, lockName)
         }
     }
 }
