@@ -1,6 +1,30 @@
 const DEFAULT_DEEPL_API_URL = 'https://api-free.deepl.com/v2/translate'
 const GOOGLE_TRANSLATE_ENDPOINT = 'https://translate.googleapis.com/translate_a/single'
 
+// A single translation request must never hang. Google's public endpoint
+// throttles Cloudflare's egress IPs hard, and without a deadline those requests
+// would hang until the Worker is killed -- taking down the whole sync run before
+// it can insert anything. With a deadline a blocked request aborts quickly and
+// the caller falls back to the original text instead.
+const TRANSLATE_REQUEST_TIMEOUT_MS = 8000
+// DeepL batches up to 40 texts per request, so it gets a longer deadline than a
+// single-text Google request, while still never hanging the run indefinitely.
+const DEEPL_REQUEST_TIMEOUT_MS = 20000
+
+async function fetchWithTimeout(
+    input: string,
+    init: RequestInit,
+    timeoutMs: number
+): Promise<Response> {
+    const controller = new AbortController()
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs)
+    try {
+        return await fetch(input, { ...init, signal: controller.signal })
+    } finally {
+        clearTimeout(timeoutId)
+    }
+}
+
 type DeepLTranslationResponse = {
     translations: Array<{
         text: string
@@ -64,13 +88,13 @@ async function translateWithGooglePublic(
     url.searchParams.set('dt', 't')
     url.searchParams.set('q', text)
 
-    const response = await fetch(url.toString(), {
+    const response = await fetchWithTimeout(url.toString(), {
         method: 'GET',
         headers: {
             'User-Agent': 'Polish-ecommerce-free-translate/1.0',
         },
         cache: 'no-store',
-    })
+    }, TRANSLATE_REQUEST_TIMEOUT_MS)
 
     if (!response.ok) {
         const body = await response.text()
@@ -101,10 +125,28 @@ export async function translateTexts(
         const sourceLang = normalizeLangCode(options.sourceLang, 'pl')
         const targetLang = normalizeLangCode(options.targetLang, 'en')
 
+        // Circuit breaker: the public Google endpoint frequently blocks our host
+        // outright. A per-request timeout alone is not enough -- hundreds of texts
+        // each waiting out the timeout would still exhaust the run's time budget.
+        // So once failures pile up we stop calling Google entirely and fall back
+        // to the original text for the remaining items, keeping the run bounded.
+        const GOOGLE_FAILURE_LIMIT = 5
+        let failureCount = 0
+        let circuitOpen = false
+
         return mapWithConcurrency(cleanTexts, 4, async (text, index) => {
+            if (circuitOpen) {
+                return cleanTexts[index]
+            }
             try {
-                return await translateWithGooglePublic(text, sourceLang, targetLang)
+                const translated = await translateWithGooglePublic(text, sourceLang, targetLang)
+                failureCount = 0
+                return translated
             } catch {
+                failureCount += 1
+                if (failureCount >= GOOGLE_FAILURE_LIMIT) {
+                    circuitOpen = true
+                }
                 return cleanTexts[index]
             }
         })
@@ -133,7 +175,7 @@ export async function translateTexts(
             formData.append('text', text)
         }
 
-        const response = await fetch(apiUrl, {
+        const response = await fetchWithTimeout(apiUrl, {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/x-www-form-urlencoded',
@@ -141,7 +183,7 @@ export async function translateTexts(
             },
             body: formData.toString(),
             cache: 'no-store',
-        })
+        }, DEEPL_REQUEST_TIMEOUT_MS)
 
         if (!response.ok) {
             const responseText = await response.text()
