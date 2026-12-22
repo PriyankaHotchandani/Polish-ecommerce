@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { createServiceClient } from '@/utils/supabase/service'
 import { readWorkbookSourceConfig } from '@/utils/sourceWorkbook'
 import { translateUniqueMap } from '@/utils/deeplTranslation'
+import { getSupabaseUrl } from '@/utils/publicEnv'
 import type { Database } from '@/types/database.types'
 
 export const runtime = 'nodejs'
@@ -97,6 +98,41 @@ async function fetchFeedTolerant(label: string, url: string): Promise<FeedFetchR
         console.error(`[inventory-sync] ${label} feed fetch failed, continuing without it: ${message}`)
         return { content: '', durationMs: 0 }
     }
+}
+
+/**
+ * Fetches the Nokaut catalogue feed directly, falling back to a cached copy in
+ * Supabase Storage when the direct fetch comes back empty.
+ *
+ * Confirmed by downloading the exact same URL by hand: the supplier returns a
+ * real ~15MB+ file to an ordinary browser, but this Worker's own outbound fetch
+ * gets 0 bytes back -- a request-origin block on the supplier's side (not a dead
+ * feed, not a format change; the downloaded copy parses with this same code
+ * without any changes). A GitHub Actions workflow, whose IP ranges this supplier
+ * does not block, fetches the feed on a schedule and caches it in the
+ * "supplier-feeds" bucket; this is the fallback source when the direct fetch
+ * fails. Whichever source answers, the result is handled identically downstream
+ * -- this only decides which bytes feed the rest of the full sync.
+ */
+async function fetchNokautFeed(primaryUrl: string): Promise<FeedFetchResult> {
+    const primary = await fetchFeedTolerant('Nokaut', primaryUrl)
+    if (primary.content.length > 0) {
+        return primary
+    }
+
+    const supabaseUrl = getSupabaseUrl()
+    if (!supabaseUrl) {
+        return primary
+    }
+
+    const cacheUrl = `${supabaseUrl}/storage/v1/object/public/supplier-feeds/nokaut-latest.xml`
+    const cached = await fetchFeedTolerant('Nokaut (cached fallback)', cacheUrl)
+
+    if (cached.content.length > 0) {
+        console.warn('[inventory-sync] Nokaut direct fetch returned empty; used the cached fallback copy instead.')
+    }
+
+    return cached
 }
 
 type ParseStockResult = {
@@ -834,7 +870,7 @@ async function runSync(request: NextRequest) {
         // minute; flags sourced from the (much smaller) E24 feed are unaffected.
         const [nokautFetch, stockFetch, infoFetch, e24Fetch] = await Promise.all([
             isFullSync
-                ? fetchFeedTolerant('Nokaut', nokautFeedUrl)
+                ? fetchNokautFeed(nokautFeedUrl)
                 : Promise.resolve<FeedFetchResult>({ content: '', durationMs: 0 }),
             fetchFeedTolerant('Stock', stockFeedUrl),
             fetchFeedTolerant('Info', infoFeedUrl),

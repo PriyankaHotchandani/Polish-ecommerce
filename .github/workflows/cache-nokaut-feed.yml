@@ -1,0 +1,103 @@
+name: Cache Nokaut Feed
+
+# The Nokaut catalogue feed is the only supplier feed with product title/image/
+# category data, so it's the only source the full sync can create new products
+# from. Confirmed by hand: the supplier returns a real ~15MB+ file to an
+# ordinary browser or to GitHub Actions, but 0 bytes to the Cloudflare Worker
+# that runs the sync -- a request-origin block on the supplier's side, not a
+# dead feed. GitHub's IP ranges aren't blocked (this exact integration ran from
+# GitHub Actions successfully before the Cloudflare migration), so this job
+# fetches the feed here and caches it in Supabase Storage; the sync route falls
+# back to that cached copy whenever its own direct fetch comes back empty.
+#
+# Scheduled ~75 minutes before each Cloudflare full-sync cron (wrangler.jsonc:
+# "15 2,8,14,20 * * *" UTC) so a fresh cache is in place before the sync reads
+# it, without being so close that a slow run risks missing the window.
+
+on:
+  schedule:
+    - cron: '0 1,7,13,19 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: cache-nokaut-feed
+  cancel-in-progress: false
+
+jobs:
+  cache-feed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Fetch and cache the Nokaut feed
+        env:
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          NOKAUT_FEED_URL: ${{ secrets.SUPPLIER_NOKAUT_FEED_URL || 'https://sklep757254.shoparena.pl/console/integration/execute/name/Nokaut' }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${SUPABASE_SERVICE_ROLE_KEY:-}" ]; then
+            echo "SUPABASE_SERVICE_ROLE_KEY secret is required"
+            exit 1
+          fi
+
+          # Project URL is not a secret -- the same value already sits in
+          # wrangler.jsonc, README.md and .env.example in plain text.
+          SUPABASE_URL="https://mdwbxwsrbqxyefbuwstr.supabase.co"
+          FEED_FILE="nokaut-feed.xml"
+          MIN_BYTES=1000000 # the real feed has run 15-18MB; well under that means a bad fetch
+
+          attempt=1
+          max_attempts=3
+          fetched=0
+
+          while [ "$attempt" -le "$max_attempts" ]; do
+            echo "Fetch attempt $attempt/$max_attempts -> $NOKAUT_FEED_URL"
+
+            set +e
+            http_code=$(curl -sS -o "$FEED_FILE" -w "%{http_code}" \
+              "$NOKAUT_FEED_URL" \
+              -H "Accept: text/plain,text/*,*/*" \
+              -H "User-Agent: Polish-ecommerce-inventory-sync/1.0" \
+              --connect-timeout 20 \
+              --max-time 120)
+            curl_exit=$?
+            set -e
+
+            size=$(stat -c%s "$FEED_FILE" 2>/dev/null || echo 0)
+            echo "HTTP $http_code, curl_exit=$curl_exit, size=$size bytes"
+
+            if [ "$curl_exit" -eq 0 ] && [ "$http_code" -eq 200 ] && [ "$size" -ge "$MIN_BYTES" ]; then
+              fetched=1
+              break
+            fi
+
+            if [ "$attempt" -lt "$max_attempts" ]; then
+              sleep 5
+            fi
+            attempt=$((attempt + 1))
+          done
+
+          if [ "$fetched" -ne 1 ]; then
+            echo "Could not fetch a complete Nokaut feed after $max_attempts attempt(s) -- leaving the existing cache untouched."
+            exit 1
+          fi
+
+          echo "Uploading $size bytes to Supabase Storage (supplier-feeds/nokaut-latest.xml)..."
+
+          upload_code=$(curl -sS -o upload-response.json -w "%{http_code}" \
+            -X POST "${SUPABASE_URL}/storage/v1/object/supplier-feeds/nokaut-latest.xml" \
+            -H "Authorization: Bearer ${SUPABASE_SERVICE_ROLE_KEY}" \
+            -H "Content-Type: application/xml" \
+            -H "x-upsert: true" \
+            --data-binary "@${FEED_FILE}" \
+            --max-time 120)
+
+          cat upload-response.json || true
+          echo
+
+          if [ "$upload_code" -lt 200 ] || [ "$upload_code" -ge 300 ]; then
+            echo "Upload failed with HTTP $upload_code"
+            exit 1
+          fi
+
+          echo "Nokaut feed cached successfully ($size bytes)."
